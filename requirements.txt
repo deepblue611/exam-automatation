@@ -1,0 +1,8 @@
+streamlit
+pandas
+pillow
+pytesseract
+pymupdf
+# 아래는 선택 (무겁지만 한글 인식률/수식 OCR용)
+# easyocr
+# pix2tex
