@@ -3,15 +3,21 @@
 
 실행:  streamlit run app.py
 """
+import base64
 import datetime as dt
+import hashlib
+import html
 import io
 import json
+import random
+import re
 import shutil
 import sqlite3
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image
 
 try:
@@ -322,7 +328,7 @@ if "msg" in s:
     kind, text = s.pop("msg")
     (st.success if kind == "success" else st.error)(text)
 
-tab_add, tab_list = st.tabs(["➕ 문제 추가", "📚 문제 목록 / 수정"])
+tab_add, tab_list, tab_exam = st.tabs(["➕ 문제 추가", "📚 문제 목록 / 수정", "📝 시험지 만들기"])
 
 # ── 탭 1: 문제 추가 ──
 with tab_add:
@@ -366,6 +372,7 @@ with tab_add:
         st.text_input("세부개념", key="f_concept", placeholder="예: 이차함수의 최대·최소")
         st.text_area(
             "본문 (수식은 $...$ 로 감싸기)", key="body", height=200,
+            help="[조건] ... [/조건] 으로 감싸면 시험지에서 (가)(나) 조건 박스로 출력돼요.",
             placeholder=r"예: 이차함수 $f(x)=x^2-4x+3$ 의 최솟값은?",
         )
         if s["f_type"] == "객관식":
@@ -482,3 +489,522 @@ with tab_list:
                 if row["image_path"] and Path(row["image_path"]).exists():
                     st.image(row["image_path"])
                 st.markdown(f"**정답:** {s[f'e_answer_{pid}']}")
+
+
+# ═════════════════════════ 시험지 생성기 (HTML → 인쇄 / PDF 저장) ═════════════════════════
+TYPE_ORDER = {"객관식": 0, "단답형": 1, "서술형": 2}
+SEC_LABEL = {"객관식": "5지선다형", "단답형": "단답형", "서술형": "서술형"}
+PAPER = {"A4": (210, 297), "B4": (257, 364)}
+
+
+def fetch_problems(ids):
+    """id 순서를 유지한 채 문제 전체 행을 dict 리스트로 가져옴."""
+    if not ids:
+        return []
+    conn = get_conn()
+    rows = conn.execute(
+        f"SELECT * FROM problems WHERE id IN ({','.join('?' * len(ids))})", list(ids)
+    ).fetchall()
+    conn.close()
+    by_id = {r["id"]: dict(r) for r in rows}
+    return [by_id[i] for i in ids if i in by_id]
+
+
+def fmt_text(text):
+    """HTML 이스케이프 + 줄바꿈 + [조건]...[/조건] 박스. ($...$ 수식은 KaTeX가 처리)"""
+    t = html.escape((text or "").strip(), quote=False)
+    t = re.sub(
+        r"\s*\[조건\](.*?)\[/조건\]\s*",
+        lambda m: f'<div class="cond">{m.group(1).strip()}</div>',
+        t,
+        flags=re.S,
+    )
+    return t.replace("\n", "<br>")
+
+
+def img_tag(path):
+    """이미지를 base64로 내장 → 다운로드한 HTML 한 파일만으로 완결."""
+    if not path:
+        return ""
+    p = Path(path)
+    if not p.exists():
+        return ""
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}.get(
+        p.suffix.lower(), "image/png"
+    )
+    b64 = base64.b64encode(p.read_bytes()).decode()
+    return f'<div class="fig"><img src="data:{mime};base64,{b64}"></div>'
+
+
+def choices_html(choices):
+    """보기 길이에 따라 5열 / 3열 / 1열 자동 배치 (수능 스타일)."""
+    if not choices:
+        return ""
+    plain = [re.sub(r"\\[a-zA-Z]+|[{}$^_\\]", "", c) for c in choices]
+    longest = max(len(x) for x in plain)
+    cls = "c5" if longest <= 10 else ("c3" if longest <= 24 else "c1")
+    items = "".join(
+        f'<div class="ch"><span class="cn">{CIRCLED[i]}</span>{fmt_text(c)}</div>'
+        for i, c in enumerate(choices[:5])
+    )
+    return f'<div class="choices {cls}">{items}</div>'
+
+
+def build_units(problems, cfg):
+    units = []
+    prev_type = None
+    for n, p in enumerate(problems, 1):
+        sec = ""
+        if p["type"] != prev_type:
+            label = SEC_LABEL.get(p["type"], p["type"])
+            sec = f'<div class="sec"><span>{label}</span></div>'
+            prev_type = p["type"]
+
+        body = fmt_text(p["body"])
+        if cfg["show_points"] and p.get("points"):
+            body += f' <span class="pt">[{p["points"]}점]</span>'
+
+        choices = json.loads(p.get("choices") or "[]")
+        extra = ""
+        if cfg["answer_mode"]:
+            extra = f'<div class="ans"><b>정답</b> {fmt_text(p["answer"])}</div>'
+            if p.get("solution"):
+                extra += f'<div class="sol"><b>해설</b><br>{fmt_text(p["solution"])}</div>'
+
+        units.append(
+            f'<div class="unit" data-sec="{1 if sec else 0}" data-no="{n}">{sec}'
+            f'<div class="prob"><div class="no">{n}.</div><div class="content">'
+            f'<div class="body">{body}</div>{img_tag(p.get("image_path"))}'
+            f"{choices_html(choices)}{extra}</div></div></div>"
+        )
+
+    if cfg["answer_mode"]:
+        cells = "".join(
+            f'<span class="ac"><b>{n}</b>&nbsp;{fmt_text(p["answer"])}</span>'
+            for n, p in enumerate(problems, 1)
+        )
+        units.insert(
+            0,
+            '<div class="unit" data-sec="1" data-no="0"><div class="sec"><span>정답표</span></div>'
+            f'<div class="atable">{cells}</div></div>',
+        )
+    return units
+
+
+def info_html(cfg):
+    parts = []
+    if cfg["show_name"]:
+        parts.append('<span>이름 <span class="line" style="width:34mm"></span></span>')
+    if cfg["show_date"]:
+        parts.append('<span>날짜 <span class="line" style="width:26mm"></span></span>')
+    parts.append(f'<span>시험 시간 <b>{cfg["minutes"]}분</b></span>')
+    if cfg["show_total"]:
+        parts.append(f'<span>총점 <b>{cfg["total"]}점</b></span>')
+    if cfg["show_score"]:
+        parts.append(
+            f'<span>점수 <span class="line" style="width:14mm"></span> / {cfg["total"]}</span>'
+        )
+    return '<div class="info sans">' + "".join(parts) + "</div>"
+
+
+def head1_html(cfg):
+    e = html.escape
+    period = e(cfg["period"])
+    shown = f'<span class="period sans">{period}</span>' if period else ""
+    ghost = f'<span class="period sans ghost">{period}</span>' if period else ""
+    return (
+        f'<div class="h1-top sans"><div class="h1-title">{e(cfg["title"])}</div>'
+        f'<div class="h1-num">1</div></div>'
+        f'<div class="h1-main">{shown}<span class="subject sans">{e(cfg["subject"])}</span>{ghost}</div>'
+        f'{info_html(cfg)}<div class="rule"></div>'
+    )
+
+
+EXAM_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8">
+<title>%%TITLE%%</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
+<style>
+@page { size: %%W%%mm %%H%%mm; margin: 0; }
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body { font-family: "Batang","바탕","KoPubWorldBatang","AppleMyungjo","Noto Serif KR",serif;
+       font-size: %%FONT%%pt; line-height: 1.6; color: #000; background: #777; }
+.sans { font-family: "Malgun Gothic","맑은 고딕","Apple SD Gothic Neo","Noto Sans KR",sans-serif; }
+
+.bar { position: sticky; top: 0; z-index: 10; background: #222; color: #fff; padding: 6px 12px;
+       font-size: 13px; line-height: 1.4; display: flex; gap: 10px; align-items: center; }
+.bar button { padding: 4px 10px; cursor: pointer; }
+
+.page { width: %%W%%mm; height: %%H%%mm; margin: 10px auto; background: #fff;
+        padding: 10mm 12mm 6mm; display: flex; flex-direction: column;
+        overflow: hidden; box-shadow: 0 0 6px rgba(0,0,0,.5); }
+@media print {
+  body { background: #fff; }
+  .bar { display: none; }
+  .page { margin: 0; box-shadow: none; break-after: page; page-break-after: always; }
+  .page:last-child { break-after: auto; page-break-after: auto; }
+}
+
+/* 머리글 */
+.h1-top { position: relative; text-align: center; font-size: 1.1em; }
+.h1-num { position: absolute; right: 0; top: -2mm; font-size: 2.6em; line-height: 1; }
+.h1-main { display: flex; align-items: center; gap: 8mm; margin-top: 4mm; }
+.period { border: .35mm solid #000; border-radius: 6mm; padding: 1mm 4mm; font-size: 1.15em; white-space: nowrap; }
+.period.ghost { visibility: hidden; }
+.subject { flex: 1; text-align: center; font-size: 2.5em; font-weight: bold; line-height: 1.2; }
+.info { display: flex; flex-wrap: wrap; gap: 2mm 8mm; align-items: flex-end; margin-top: 3mm; font-size: .95em; }
+.line { display: inline-block; border-bottom: .3mm solid #000; height: 1em; vertical-align: bottom; }
+.rule { border-top: .7mm solid #000; margin-top: 2.5mm; }
+.hn { display: grid; grid-template-columns: 1fr auto 1fr; align-items: end; }
+.hn .c { font-size: 1.6em; font-weight: bold; }
+.hn .l, .hn .r { font-size: 2.2em; line-height: 1; }
+.hn .r { text-align: right; }
+
+/* 본문 2단 */
+.cols { flex: 1; display: flex; min-height: 0; margin-top: 3mm; }
+.col { flex: 1; min-width: 0; overflow: hidden; padding-right: 4.5mm; }
+.col + .col { padding-right: 0; padding-left: 4.5mm; border-left: .3mm solid #000; }
+.col.fixed { display: flex; flex-direction: column; }
+.col.fixed .unit { padding-bottom: 0; min-height: 0; }
+
+.unit { padding-bottom: %%GAP%%mm; }
+.sec { margin: 0 0 4mm; }
+.sec span { display: inline-block; border: .3mm solid #000; padding: .8mm 9mm; font-size: 1.05em;
+            font-family: "Malgun Gothic","맑은 고딕","Apple SD Gothic Neo","Noto Sans KR",sans-serif; }
+.prob { display: grid; grid-template-columns: 1.9em 1fr; }
+.no { font-weight: bold; }
+.content { min-width: 0; }
+.pt { white-space: nowrap; }
+.cond { border: .3mm solid #000; padding: 2mm 3mm; margin: 2mm 0; }
+.fig { text-align: center; margin: 2mm 0; }
+.fig img { max-width: 100%; max-height: 70mm; }
+.choices { display: grid; gap: 1mm 2mm; margin-top: 2.5mm; }
+.c5 { grid-template-columns: repeat(5, auto); justify-content: space-between; }
+.c3 { grid-template-columns: repeat(3, auto); justify-content: space-between; }
+.c1 { grid-template-columns: 1fr; }
+.cn { margin-right: .3em; }
+.ans { margin-top: 2mm; }
+.sol { margin-top: 1mm; font-size: .95em; }
+.atable { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1mm 2mm; }
+
+/* 바닥글: 쪽번호 상자 */
+.foot { height: 9mm; display: flex; justify-content: center; align-items: flex-end; }
+.pbox { position: relative; width: 16mm; height: 7mm; border: .3mm solid #000; font-size: 8pt; line-height: 1; }
+.pbox::after { content: ""; position: absolute; left: 50%; top: 50%; width: 17.5mm;
+               border-top: .3mm solid #000; transform: translate(-50%, -50%) rotate(-23.6deg); }
+.pn { position: absolute; left: 1.5mm; top: .6mm; }
+.pt2 { position: absolute; right: 1.5mm; bottom: .6mm; }
+</style></head>
+<body>
+<div class="bar sans">
+  <button onclick="window.print()">🖨 인쇄 / PDF로 저장</button>
+  <button onclick="location.reload()">↻ 다시 배치</button>
+  <span id="warn">배치 중...</span>
+</div>
+<template id="head1">%%HEAD1%%</template>
+<div id="source">%%UNITS%%</div>
+<div id="pages"></div>
+<script>
+(function () {
+  const CFG = %%CFG%%;
+  const root = document.getElementById('pages');
+  const pages = [];
+  let colIdx = 0;
+  const esc = s => s.replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[c]));
+
+  function headN(n) {
+    return '<div class="hn sans"><div class="l">' + (n % 2 === 0 ? n : '') + '</div><div class="c">'
+      + esc(CFG.subject) + '</div><div class="r">' + (n % 2 === 1 ? n : '') + '</div></div><div class="rule"></div>';
+  }
+  function makePage() {
+    const n = pages.length + 1;
+    const el = document.createElement('div');
+    el.className = 'page';
+    el.innerHTML = (n === 1 ? document.getElementById('head1').innerHTML : headN(n))
+      + '<div class="cols"><div class="col"></div><div class="col"></div></div>'
+      + '<div class="foot"><div class="pbox sans"><span class="pn">' + n + '</span><span class="pt2">0</span></div></div>';
+    root.appendChild(el);
+    pages.push(el);
+    return el;
+  }
+  const curCol = () => pages[pages.length - 1].querySelectorAll('.col')[colIdx];
+  function nextCol() { if (colIdx === 0) { colIdx = 1; } else { makePage(); colIdx = 0; } }
+
+  const fixedMode = CFG.layout === 'fixed' && !CFG.answer;
+
+  function layout() {
+    const src = document.getElementById('source');
+    const units = Array.from(src.children);
+    makePage(); colIdx = 0;
+
+    if (fixedMode) {
+      let count = 0;
+      units.forEach(u => {
+        if (u.dataset.sec === '1' && count > 0) { nextCol(); count = 0; }
+        if (count >= CFG.perCol) { nextCol(); count = 0; }
+        curCol().appendChild(u);
+        u.style.flex = '0 0 ' + (100 / CFG.perCol) + '%';
+        count++;
+      });
+      document.querySelectorAll('.col').forEach(c => c.classList.add('fixed'));
+    } else {
+      units.forEach(u => {
+        const c = curCol();
+        c.appendChild(u);
+        if (c.scrollHeight > c.clientHeight + 1 && c.children.length > 1) {
+          c.removeChild(u); nextCol(); curCol().appendChild(u);
+        }
+      });
+    }
+    src.remove();
+
+    const total = pages.length;
+    document.querySelectorAll('.pt2').forEach(e => { e.textContent = total; });
+
+    const bad = [];
+    if (fixedMode) {
+      document.querySelectorAll('.unit').forEach(u => {
+        if (u.scrollHeight > u.clientHeight + 2) bad.push(u.dataset.no + '번');
+      });
+    } else {
+      pages.forEach((p, i) => p.querySelectorAll('.col').forEach(c => {
+        if (c.scrollHeight > c.clientHeight + 2) bad.push((i + 1) + '쪽');
+      }));
+    }
+    document.getElementById('warn').textContent = bad.length
+      ? '⚠ 칸을 넘치는 곳: ' + Array.from(new Set(bad)).join(', ') + ' (열당 문제 수·글자 크기·여백을 줄여 보세요)'
+      : '✔ 총 ' + total + '쪽';
+  }
+
+  function run() {
+    try {
+      if (typeof renderMathInElement === 'function') {
+        renderMathInElement(document.getElementById('source'), {
+          delimiters: [
+            {left: '$$', right: '$$', display: true},
+            {left: '$', right: '$', display: false},
+            {left: '\\(', right: '\\)', display: false},
+            {left: '\\[', right: '\\]', display: true}
+          ],
+          throwOnError: false
+        });
+      } else {
+        console.warn('KaTeX를 불러오지 못했어요 (인터넷 연결 확인). 수식이 원문 그대로 보입니다.');
+      }
+    } catch (e) { console.warn(e); }
+    const imgs = Array.from(document.querySelectorAll('#source img'));
+    Promise.all(imgs.map(im => im.complete ? Promise.resolve()
+        : new Promise(r => { im.onload = im.onerror = r; })))
+      .then(() => (document.fonts ? document.fonts.ready : null))
+      .then(() => setTimeout(layout, 400));
+  }
+  window.addEventListener('load', run);
+})();
+</script>
+</body></html>
+"""
+
+
+def build_exam_html(problems, cfg):
+    w, h = PAPER[cfg["paper"]]
+    js_cfg = json.dumps(
+        {
+            "subject": cfg["subject"],
+            "layout": cfg["layout"],
+            "perCol": cfg["per_col"],
+            "answer": cfg["answer_mode"],
+        },
+        ensure_ascii=False,
+    ).replace("</", "<\\/")
+    repl = {
+        "W": str(w),
+        "H": str(h),
+        "FONT": str(cfg["font_pt"]),
+        "GAP": str(cfg["gap_mm"]),
+        "TITLE": html.escape(cfg["title"]),
+        "HEAD1": head1_html(cfg),
+        "UNITS": "".join(build_units(problems, cfg)),
+        "CFG": js_cfg,
+    }
+    return re.sub(r"%%(\w+)%%", lambda m: repl.get(m.group(1), m.group(0)), EXAM_TEMPLATE)
+
+
+# ═════════════════════════ 탭 3: 시험지 만들기 ═════════════════════════
+def autofill(ids, n):
+    k = min(int(n), len(ids))
+    st.session_state["x_sel"] = random.sample(ids, k) if k else []
+
+
+def record_used(ids):
+    conn = get_conn()
+    conn.executemany(
+        "UPDATE problems SET last_used = ? WHERE id = ?",
+        [(dt.date.today().isoformat(), i) for i in ids],
+    )
+    conn.commit()
+    conn.close()
+    notify("success", f"{len(ids)}문제의 출제일을 오늘로 기록했어요.")
+
+
+def render_exam_tab():
+    s = st.session_state
+    s.setdefault("x_sel", [])
+
+    conn = get_conn()
+    pool = pd.read_sql_query(
+        "SELECT id, unit, concept, difficulty, type, points, status, last_used, body "
+        "FROM problems ORDER BY id",
+        conn,
+    )
+    conn.close()
+    if pool.empty:
+        st.info("먼저 '문제 추가' 탭에서 문제를 입력해 주세요.")
+        return
+
+    # ① 시험 정보
+    st.subheader("① 시험 정보")
+    c = st.columns(3)
+    title = c[0].text_input("시험 제목", "2026학년도 모의고사 문제지", key="x_title")
+    subject = c[1].text_input("영역/과목명", "수학 영역", key="x_subject")
+    period = c[2].text_input("교시·회차 표시 (비워도 됨)", "제 2 교시", key="x_period")
+    c = st.columns(4)
+    minutes = c[0].number_input("시험 시간 (분)", 1, 300, 100, key="x_minutes")
+    show_name = c[1].checkbox("이름 칸", True, key="x_name")
+    show_date = c[2].checkbox("날짜 칸", False, key="x_date")
+    show_score = c[3].checkbox("점수 칸", True, key="x_score")
+    c = st.columns(4)
+    show_total = c[0].checkbox("총점 표시", True, key="x_total")
+    show_points = c[1].checkbox("문항 배점 [n점] 표시", True, key="x_pts")
+    paper = c[2].selectbox("용지", list(PAPER), key="x_paper")
+    font_pt = c[3].slider("글자 크기 (pt)", 8.0, 13.0, 10.0, 0.5, key="x_font")
+    c = st.columns(2)
+    layout_label = c[0].radio(
+        "배치 방식",
+        ["칸 고정 (열당 N문제, 수능 스타일)", "자동 흐름 (문제 아래 풀이 여백)"],
+        key="x_layout",
+    )
+    fixed = layout_label.startswith("칸 고정")
+    if fixed:
+        per_col = c[1].slider("열당 문제 수", 1, 5, 2, key="x_percol")
+        gap_mm = 0
+    else:
+        gap_mm = c[1].slider("문제 아래 풀이 여백 (mm)", 0, 120, 30, key="x_gap")
+        per_col = 2
+
+    # ② 문제 고르기
+    st.subheader("② 문제 고르기")
+    labels = {
+        r.id: f"{r.id} · {r.unit} · 난이도{r.difficulty} · {r.type} · "
+        f"{r.body[:28].replace(chr(10), ' ')}"
+        for r in pool.itertuples()
+    }
+
+    with st.expander("🎲 조건으로 자동 출제 (랜덤)", expanded=False):
+        fc = st.columns(4)
+        f_units = fc[0].multiselect("단원", UNITS, key="x_f_units")
+        f_diff = fc[1].slider("난이도", 1, 5, (1, 5), key="x_f_diff")
+        f_ok = fc[2].checkbox("검수완료만", False, key="x_f_ok")
+        f_excl = fc[3].number_input("최근 N일 내 출제 제외", 0, 365, 0, key="x_f_excl")
+
+        flt = pool[pool["difficulty"].between(f_diff[0], f_diff[1])]
+        if f_units:
+            flt = flt[flt["unit"].isin(f_units)]
+        if f_ok:
+            flt = flt[flt["status"] == "검수완료"]
+        if f_excl > 0:
+            cutoff = (dt.date.today() - dt.timedelta(days=int(f_excl))).isoformat()
+            flt = flt[flt["last_used"].fillna("") < cutoff]
+
+        ac = st.columns([1, 1, 2])
+        n_pick = ac[0].number_input("뽑을 개수", 1, 100, min(10, max(len(flt), 1)), key="x_n")
+        ac[1].button(
+            "랜덤으로 담기",
+            on_click=autofill,
+            args=(flt["id"].tolist(), n_pick),
+        )
+        ac[2].caption(f"조건에 맞는 문제 {len(flt)}개 (담으면 아래 선택 목록이 바뀌어요)")
+
+    valid = [i for i in s["x_sel"] if i in labels]
+    s["x_sel"] = valid
+    options = list(dict.fromkeys(valid + pool["id"].tolist()))
+    st.multiselect(
+        "시험에 넣을 문제 (직접 선택/삭제 가능)",
+        options,
+        key="x_sel",
+        format_func=lambda i: labels.get(i, i),
+    )
+    sel = s["x_sel"]
+    if not sel:
+        st.info("문제를 선택하거나 '자동 출제'로 담아 주세요.")
+        return
+
+    # ③ 순서
+    st.subheader("③ 순서 조정")
+    group = st.checkbox("유형별로 묶기 (객관식 → 단답형 → 서술형)", True, key="x_group")
+    by_id = pool.set_index("id")
+    order_df = pd.DataFrame(
+        {
+            "순서": list(range(1, len(sel) + 1)),
+            "id": sel,
+            "단원": [by_id.loc[i, "unit"] for i in sel],
+            "난이도": [int(by_id.loc[i, "difficulty"]) for i in sel],
+            "유형": [by_id.loc[i, "type"] for i in sel],
+            "배점": [int(by_id.loc[i, "points"] or 0) for i in sel],
+            "본문": [by_id.loc[i, "body"][:36].replace("\n", " ") for i in sel],
+        }
+    )
+    sig = hashlib.md5("|".join(sel).encode()).hexdigest()[:8]
+    edited = st.data_editor(
+        order_df,
+        key=f"x_order_{sig}",
+        hide_index=True,
+        use_container_width=True,
+        disabled=["id", "단원", "난이도", "유형", "배점", "본문"],
+        column_config={"순서": st.column_config.NumberColumn("순서", min_value=1, step=1)},
+    )
+    ed = edited.copy()
+    ed["_t"] = ed["유형"].map(TYPE_ORDER).fillna(9)
+    ed = ed.sort_values(["_t", "순서"] if group else ["순서"], kind="stable")
+    ordered_ids = ed["id"].tolist()
+    problems = fetch_problems(ordered_ids)
+    total = sum(int(p.get("points") or 0) for p in problems)
+    st.caption(f"총 {len(problems)}문제 · 총점 {total}점")
+
+    cfg = dict(
+        title=title, subject=subject, period=period, minutes=int(minutes),
+        show_name=show_name, show_date=show_date, show_score=show_score,
+        show_total=show_total, show_points=show_points, paper=paper,
+        font_pt=font_pt, layout="fixed" if fixed else "auto",
+        per_col=per_col, gap_mm=gap_mm, total=total, answer_mode=False,
+    )
+    exam_html = build_exam_html(problems, cfg)
+    ans_html = build_exam_html(
+        problems,
+        {**cfg, "answer_mode": True, "layout": "auto", "gap_mm": 4,
+         "title": f"{title} (정답 및 해설)"},
+    )
+
+    # ④ 미리보기 / 내보내기
+    st.subheader("④ 미리보기 · 내보내기")
+    stamp = dt.date.today().strftime("%Y%m%d")
+    d = st.columns(3)
+    d[0].download_button(
+        "📄 시험지 HTML 다운로드", exam_html, file_name=f"exam_{stamp}.html", mime="text/html"
+    )
+    d[1].download_button(
+        "✅ 정답·해설 HTML 다운로드", ans_html, file_name=f"exam_{stamp}_answer.html",
+        mime="text/html",
+    )
+    d[2].button("📌 출제 이력에 기록", on_click=record_used, args=(ordered_ids,))
+    st.caption(
+        "다운로드한 HTML을 브라우저(크롬 권장)로 열고 인쇄(Ctrl+P) → 'PDF로 저장'. "
+        "용지 크기를 설정과 같게, 여백은 '없음'으로 맞추세요. 수식 표시에 인터넷 연결이 필요해요."
+    )
+    components.html(exam_html, height=1100, scrolling=True)
+
+
+with tab_exam:
+    render_exam_tab()
