@@ -43,6 +43,8 @@ UNITS = [
 TYPES = ["객관식", "단답형", "서술형"]
 STATUS = ["초안", "검수완료"]
 CIRCLED = ["①", "②", "③", "④", "⑤"]
+# 보기 배치 (문제마다 선택): 자동 = 보기 길이에 따라 5열/3열/1열을 알아서 고름
+CHOICE_LAYOUTS = {"auto": "자동", "c5": "가로 한 줄 (5열)", "c3": "3열", "c1": "세로 (1열)"}
 
 st.set_page_config(page_title="문제은행", layout="wide")
 
@@ -61,16 +63,19 @@ def init_db():
         CREATE TABLE IF NOT EXISTS problems (
             id          TEXT PRIMARY KEY,
             subject     TEXT DEFAULT '수학',
+            title       TEXT,
             unit        TEXT,
             concept     TEXT,
             difficulty  INTEGER CHECK (difficulty BETWEEN 1 AND 5),
             type        TEXT,
             body        TEXT NOT NULL,
             choices     TEXT,          -- JSON 리스트 (객관식만)
+            choice_layout TEXT,        -- 보기 배치: auto / c5 / c3 / c1
             answer      TEXT NOT NULL,
             solution    TEXT,
             points      INTEGER,
             source      TEXT,
+            tags        TEXT,          -- 쉼표로 구분 (예: 기출,킬러)
             image_path  TEXT,
             status      TEXT DEFAULT '초안',
             last_used   DATE,
@@ -79,6 +84,11 @@ def init_db():
         )
         """
     )
+    # 예전 DB(제목 컬럼 없음) 자동 업그레이드
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(problems)")]
+    for col in ("title", "tags", "choice_layout"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE problems ADD COLUMN {col} TEXT")
     conn.commit()
     conn.close()
 
@@ -97,6 +107,15 @@ def backup_db():
 
 def notify(kind, text):
     st.session_state["msg"] = (kind, text)
+
+
+def parse_tags(text):
+    """'기출, 킬러 #6월모평' → ['기출', '킬러', '6월모평']"""
+    return list(dict.fromkeys(t for t in re.split(r"[,\s#]+", text or "") if t))
+
+
+def fmt_tags(text):
+    return ",".join(parse_tags(text))
 
 
 # ───────────────────────── OCR ─────────────────────────
@@ -245,14 +264,16 @@ def save_problem():
         conn.execute(
             """
             INSERT INTO problems
-              (id, subject, unit, concept, difficulty, type, body, choices, answer,
-               solution, points, source, image_path, status, created_at, updated_at)
-            VALUES (?, '수학', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              (id, subject, title, unit, concept, difficulty, type, body, choices, choice_layout, answer,
+               solution, points, source, tags, image_path, status, created_at, updated_at)
+            VALUES (?, '수학', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                pid, s["f_unit"], s.get("f_concept", "").strip(), s["f_diff"], ptype,
-                body, json.dumps(choices, ensure_ascii=False), answer,
+                pid, s.get("f_title", "").strip(), s["f_unit"], s.get("f_concept", "").strip(),
+                s["f_diff"], ptype,
+                body, json.dumps(choices, ensure_ascii=False), s.get("f_clayout", "auto"), answer,
                 s.get("solution", "").strip(), s["points"], s.get("source", "").strip(),
+                fmt_tags(s.get("f_tags", "")),
                 img_path, s["f_status"], now, now,
             ),
         )
@@ -266,6 +287,8 @@ def save_problem():
     s["body"] = ""
     s["answer"] = ""
     s["solution"] = ""
+    s["f_title"] = ""
+    s["f_clayout"] = "auto"
     s["f_concept"] = ""
     s["formula"] = ""
     for i in range(1, 6):
@@ -277,23 +300,46 @@ def save_problem():
 def update_problem(pid):
     s = st.session_state
     choices = [c.strip() for c in s[f"e_choices_{pid}"].splitlines() if c.strip()]
+    fk = s.get(f"e_fk_{pid}", 0)
     conn = get_conn()
-    conn.execute(
-        """
-        UPDATE problems SET unit=?, concept=?, difficulty=?, type=?, body=?, choices=?,
-               answer=?, solution=?, points=?, source=?, status=?, updated_at=?
-        WHERE id=?
-        """,
-        (
-            s[f"e_unit_{pid}"], s[f"e_concept_{pid}"], s[f"e_diff_{pid}"], s[f"e_type_{pid}"],
-            s[f"e_body_{pid}"], json.dumps(choices, ensure_ascii=False), s[f"e_answer_{pid}"],
-            s[f"e_solution_{pid}"], s[f"e_points_{pid}"], s[f"e_source_{pid}"],
-            s[f"e_status_{pid}"], dt.datetime.now().isoformat(timespec="seconds"), pid,
-        ),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        old = conn.execute("SELECT image_path FROM problems WHERE id = ?", (pid,)).fetchone()
+        img_path = (old["image_path"] if old else "") or ""
+
+        new_fig = s.get(f"e_fig_{pid}_{fk}")
+        if new_fig is not None:  # 새 이미지로 교체/추가
+            ext = Path(new_fig.name).suffix.lower() or ".png"
+            new_path = IMG_DIR / f"{pid}{ext}"
+            new_path.write_bytes(new_fig.getvalue())
+            if img_path and Path(img_path) != new_path:
+                Path(img_path).unlink(missing_ok=True)
+            img_path = str(new_path)
+        elif s.get(f"e_delimg_{pid}") and img_path:  # 이미지 삭제
+            Path(img_path).unlink(missing_ok=True)
+            img_path = ""
+
+        conn.execute(
+            """
+            UPDATE problems SET title=?, unit=?, concept=?, difficulty=?, type=?, body=?,
+                   choices=?, choice_layout=?, answer=?, solution=?, points=?, source=?, tags=?, status=?,
+                   image_path=?, updated_at=?
+            WHERE id=?
+            """,
+            (
+                s[f"e_title_{pid}"].strip(), s[f"e_unit_{pid}"], s[f"e_concept_{pid}"],
+                s[f"e_diff_{pid}"], s[f"e_type_{pid}"], s[f"e_body_{pid}"],
+                json.dumps(choices, ensure_ascii=False), s.get(f"e_clayout_{pid}", "auto"), s[f"e_answer_{pid}"],
+                s[f"e_solution_{pid}"], s[f"e_points_{pid}"], s[f"e_source_{pid}"],
+                fmt_tags(s[f"e_tags_{pid}"]), s[f"e_status_{pid}"], img_path,
+                dt.datetime.now().isoformat(timespec="seconds"), pid,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     backup_db()
+    s[f"e_fk_{pid}"] = fk + 1          # 업로더 초기화
+    s[f"e_delimg_{pid}"] = False
     notify("success", f"{pid} 수정 완료")
 
 
@@ -314,19 +360,24 @@ s.setdefault("fk", 0)
 s.setdefault("body", "")
 s.setdefault("answer", "")
 s.setdefault("solution", "")
+s.setdefault("f_title", "")
+s.setdefault("f_clayout", "auto")
 s.setdefault("f_concept", "")
 s.setdefault("formula", "")
 s.setdefault("f_diff", 3)
 s.setdefault("points", 3)
 s.setdefault("source", "")
+s.setdefault("f_tags", "")
 for _i in range(1, 6):
     s.setdefault(f"c{_i}", "")
 
 st.title("📐 수학 문제은행")
 
+# 메시지 자리를 항상 같은 위치에 확보 (탭 위 요소 개수가 바뀌면 탭이 첫 화면으로 초기화되는 문제 방지)
+msg_slot = st.empty()
 if "msg" in s:
     kind, text = s.pop("msg")
-    (st.success if kind == "success" else st.error)(text)
+    (msg_slot.success if kind == "success" else msg_slot.error)(text)
 
 tab_add, tab_list, tab_exam = st.tabs(["➕ 문제 추가", "📚 문제 목록 / 수정", "📝 시험지 만들기"])
 
@@ -365,6 +416,10 @@ with tab_add:
     form_col, preview_col = st.columns(2)
 
     with form_col:
+        st.text_input(
+            "문제 제목 (선택)", key="f_title",
+            placeholder="예: 이차함수 최솟값 기본  (목록 관리용, 시험지에는 인쇄되지 않아요)",
+        )
         r1 = st.columns(3)
         r1[0].selectbox("단원", UNITS, key="f_unit")
         r1[1].selectbox("유형", TYPES, key="f_type")
@@ -378,12 +433,21 @@ with tab_add:
         if s["f_type"] == "객관식":
             for i in range(1, 6):
                 st.text_input(f"보기 {CIRCLED[i - 1]}", key=f"c{i}")
+            st.selectbox(
+                "보기 배치 (이 문제만)", list(CHOICE_LAYOUTS),
+                format_func=CHOICE_LAYOUTS.get, key="f_clayout",
+                help="시험지에서 보기를 어떻게 늘어놓을지. 자동이면 보기 길이에 따라 정해져요.",
+            )
         st.text_input("정답", key="answer")
         st.text_area("해설", key="solution", height=120)
         r2 = st.columns(3)
         r2[0].number_input("배점", 1, 100, key="points")
         r2[1].text_input("출처", key="source", placeholder="예: 2025 6월 모평 12번")
         r2[2].selectbox("검수상태", STATUS, key="f_status")
+        st.text_input(
+            "태그", key="f_tags",
+            placeholder="예: 기출, 킬러, 6월모평  (쉼표·띄어쓰기로 구분 / 검색·출제 필터에 사용)",
+        )
         st.file_uploader(
             "도형/그래프 이미지 (선택)", type=["png", "jpg", "jpeg"], key=f"figure_{s['fk']}"
         )
@@ -391,6 +455,10 @@ with tab_add:
 
     with preview_col:
         st.subheader("미리보기")
+        if s.get("f_title"):
+            st.caption(f"제목: {s['f_title']}")
+        if parse_tags(s.get("f_tags")):
+            st.caption("태그: " + ", ".join(parse_tags(s["f_tags"])))
         st.markdown(s["body"] or "_본문을 입력하면 여기에 표시돼요._")
         if s["f_type"] == "객관식":
             for i in range(1, 6):
@@ -411,10 +479,18 @@ with tab_list:
     f_units = fc[0].multiselect("단원", UNITS)
     f_diff = fc[1].slider("난이도 범위", 1, 5, (1, 5))
     f_status = fc[2].multiselect("검수상태", STATUS)
-    f_kw = fc[3].text_input("본문 검색")
+    f_kw = fc[3].text_input("검색 (제목·본문·출처·태그·개념)")
+
+    conn = get_conn()
+    tag_opts = sorted({t for (x,) in conn.execute("SELECT tags FROM problems") for t in parse_tags(x)})
+    conn.close()
+    fc2 = st.columns([1, 2, 1])
+    f_src = fc2[0].text_input("출처 포함")
+    f_tags = fc2[1].multiselect("태그", tag_opts)
+    f_tag_all = fc2[2].checkbox("태그 모두 포함", True)
 
     sql = (
-        "SELECT id, unit, concept, difficulty, type, status, last_used, "
+        "SELECT id, title, unit, concept, difficulty, type, status, source, tags, last_used, "
         "SUBSTR(body, 1, 40) AS body FROM problems WHERE difficulty BETWEEN ? AND ?"
     )
     params = [f_diff[0], f_diff[1]]
@@ -424,15 +500,25 @@ with tab_list:
     if f_status:
         sql += f" AND status IN ({','.join('?' * len(f_status))})"
         params += f_status
-    if f_kw:
-        sql += " AND body LIKE ?"
-        params.append(f"%{f_kw}%")
+    for tok in f_kw.split():  # 띄어쓰기로 나눈 단어를 모두 포함 (AND)
+        sql += " AND (body LIKE ? OR title LIKE ? OR concept LIKE ? OR source LIKE ? OR tags LIKE ?)"
+        params += [f"%{tok}%"] * 5
+    if f_src.strip():
+        sql += " AND source LIKE ?"
+        params.append(f"%{f_src.strip()}%")
     sql += " ORDER BY id DESC"
 
     conn = get_conn()
     df = pd.read_sql_query(sql, conn, params=params)
     all_df = pd.read_sql_query("SELECT * FROM problems ORDER BY id", conn)
     conn.close()
+    if f_tags:
+        want = set(f_tags)
+        df = df[
+            df["tags"].apply(
+                lambda t: want <= set(parse_tags(t)) if f_tag_all else bool(want & set(parse_tags(t)))
+            )
+        ]
 
     st.caption(f"{len(df)}개 (전체 {len(all_df)}개)")
     st.dataframe(df, use_container_width=True, hide_index=True)
@@ -445,13 +531,22 @@ with tab_list:
 
     st.divider()
     if len(df):
-        pid = st.selectbox("수정/삭제할 문제", df["id"].tolist())
+        names = {
+            r.id: (r.title if isinstance(r.title, str) and r.title
+                   else r.body.replace("\n", " ")[:30])
+            for r in df.itertuples()
+        }
+        pid = st.selectbox(
+            "수정/삭제할 문제", df["id"].tolist(),
+            format_func=lambda i: f"{i} · {names.get(i, '')}",
+        )
         conn = get_conn()
         row = conn.execute("SELECT * FROM problems WHERE id = ?", (pid,)).fetchone()
         conn.close()
         if row:
             ec, ep = st.columns(2)
             with ec:
+                st.text_input("문제 제목", row["title"] or "", key=f"e_title_{pid}")
                 r = st.columns(3)
                 r[0].selectbox(
                     "단원", UNITS, key=f"e_unit_{pid}",
@@ -466,6 +561,12 @@ with tab_list:
                     "\n".join(json.loads(row["choices"] or "[]")),
                     key=f"e_choices_{pid}",
                 )
+                cl = row["choice_layout"] if row["choice_layout"] in CHOICE_LAYOUTS else "auto"
+                st.selectbox(
+                    "보기 배치 (이 문제만)", list(CHOICE_LAYOUTS),
+                    index=list(CHOICE_LAYOUTS).index(cl),
+                    format_func=CHOICE_LAYOUTS.get, key=f"e_clayout_{pid}",
+                )
                 st.text_input("정답", row["answer"], key=f"e_answer_{pid}")
                 st.text_area("해설", row["solution"] or "", height=100, key=f"e_solution_{pid}")
                 r = st.columns(3)
@@ -475,6 +576,14 @@ with tab_list:
                     "검수상태", STATUS, key=f"e_status_{pid}",
                     index=STATUS.index(row["status"]) if row["status"] in STATUS else 0,
                 )
+                st.text_input("태그", row["tags"] or "", key=f"e_tags_{pid}")
+                s.setdefault(f"e_fk_{pid}", 0)
+                st.file_uploader(
+                    "이미지 교체/추가 (png, jpg)", type=["png", "jpg", "jpeg"],
+                    key=f"e_fig_{pid}_{s[f'e_fk_{pid}']}",
+                )
+                if row["image_path"] and Path(row["image_path"]).exists():
+                    st.checkbox("현재 이미지 삭제 (새 이미지를 올리면 교체가 우선)", key=f"e_delimg_{pid}")
                 b = st.columns([1, 1, 2])
                 b[0].button("수정 저장", type="primary", on_click=update_problem, args=(pid,))
                 b[2].checkbox("삭제 확인", key=f"confirm_del_{pid}")
@@ -486,7 +595,13 @@ with tab_list:
                     [c for c in s[f"e_choices_{pid}"].splitlines() if c.strip()]
                 ):
                     st.markdown(f"{CIRCLED[i]} {c}")
-                if row["image_path"] and Path(row["image_path"]).exists():
+                new_fig = s.get(f"e_fig_{pid}_{s[f'e_fk_{pid}']}")
+                has_old = bool(row["image_path"]) and Path(row["image_path"]).exists()
+                if new_fig is not None:
+                    st.image(new_fig, caption="교체 예정 이미지 (수정 저장 시 반영)")
+                elif has_old and s.get(f"e_delimg_{pid}"):
+                    st.caption("🗑 수정 저장하면 이미지가 삭제돼요.")
+                elif has_old:
                     st.image(row["image_path"])
                 st.markdown(f"**정답:** {s[f'e_answer_{pid}']}")
 
@@ -510,6 +625,24 @@ def fetch_problems(ids):
     return [by_id[i] for i in ids if i in by_id]
 
 
+_MATH_RE = re.compile(
+    r"\$\$.*?\$\$|\$[^$]+?\$|\\\(.*?\\\)|\\\[.*?\\\]"
+    r"|\\begin\{(aligned|align\*?|gathered?)\}.*?\\end\{\1\}",
+    re.S,
+)
+
+
+def _newlines(t):
+    """수식 바깥의 줄바꿈만 <br>로. (수식 안의 줄바꿈은 공백으로 — <br>가 끼면 KaTeX가 수식을 못 찾음)"""
+    out, pos = [], 0
+    for m in _MATH_RE.finditer(t):
+        out.append(t[pos:m.start()].replace("\n", "<br>"))
+        out.append(re.sub(r"\s*\n\s*", " ", m.group(0)))
+        pos = m.end()
+    out.append(t[pos:].replace("\n", "<br>"))
+    return "".join(out)
+
+
 def fmt_text(text):
     """HTML 이스케이프 + 줄바꿈 + [조건]...[/조건] 박스. ($...$ 수식은 KaTeX가 처리)"""
     t = html.escape((text or "").strip(), quote=False)
@@ -519,7 +652,7 @@ def fmt_text(text):
         t,
         flags=re.S,
     )
-    return t.replace("\n", "<br>")
+    return _newlines(t)
 
 
 def img_tag(path):
@@ -536,13 +669,15 @@ def img_tag(path):
     return f'<div class="fig"><img src="data:{mime};base64,{b64}"></div>'
 
 
-def choices_html(choices):
-    """보기 길이에 따라 5열 / 3열 / 1열 자동 배치 (수능 스타일)."""
+def choices_html(choices, layout="auto"):
+    """보기 배치. layout이 auto면 길이에 따라 5열 / 3열 / 1열 자동 (수능 스타일)."""
     if not choices:
         return ""
     plain = [re.sub(r"\\[a-zA-Z]+|[{}$^_\\]", "", c) for c in choices]
     longest = max(len(x) for x in plain)
     cls = "c5" if longest <= 10 else ("c3" if longest <= 24 else "c1")
+    if layout in ("c5", "c3", "c1"):
+        cls = layout
     items = "".join(
         f'<div class="ch"><span class="cn">{CIRCLED[i]}</span>{fmt_text(c)}</div>'
         for i, c in enumerate(choices[:5])
@@ -575,7 +710,7 @@ def build_units(problems, cfg):
             f'<div class="unit" data-sec="{1 if sec else 0}" data-no="{n}">{sec}'
             f'<div class="prob"><div class="no">{n}.</div><div class="content">'
             f'<div class="body">{body}</div>{img_tag(p.get("image_path"))}'
-            f"{choices_html(choices)}{extra}</div></div></div>"
+            f"{choices_html(choices, p.get('choice_layout'))}{extra}</div></div></div>"
         )
 
     if cfg["answer_mode"]:
@@ -668,7 +803,7 @@ body { font-family: "Batang","바탕","KoPubWorldBatang","AppleMyungjo","Noto Se
 .col { flex: 1; min-width: 0; overflow: hidden; padding-right: 4.5mm; }
 .col + .col { padding-right: 0; padding-left: 4.5mm; border-left: .3mm solid #000; }
 .col.fixed { display: flex; flex-direction: column; }
-.col.fixed .unit { padding-bottom: 0; min-height: 0; }
+.col.fixed .unit { padding-bottom: 0; }
 
 .unit { padding-bottom: %%GAP%%mm; }
 .sec { margin: 0 0 4mm; }
@@ -734,49 +869,88 @@ body { font-family: "Batang","바탕","KoPubWorldBatang","AppleMyungjo","Noto Se
   function nextCol() { if (colIdx === 0) { colIdx = 1; } else { makePage(); colIdx = 0; } }
 
   const fixedMode = CFG.layout === 'fixed' && !CFG.answer;
+  const overflows = c => c.scrollHeight > c.clientHeight + 1;
 
-  function layout() {
-    const src = document.getElementById('source');
-    const units = Array.from(src.children);
+  // 사진이 칸보다 크면 비율을 유지한 채 줄여서 잘리지 않게 맞춤
+  function shrinkImages(u, c) {
+    const imgs = Array.from(u.querySelectorAll('.fig img'));
+    if (!imgs.length) return;
+    for (let i = 0; i < 40 && overflows(c); i++) {
+      let shrunk = false;
+      imgs.forEach(im => {
+        const h = im.getBoundingClientRect().height;
+        if (h > 60) { im.style.maxHeight = (h * 0.92) + 'px'; shrunk = true; }
+      });
+      if (!shrunk) break;
+    }
+  }
+
+  function resetUnit(u) {
+    u.style.flex = '';
+    u.style.paddingBottom = '';
+    u.querySelectorAll('.fig img').forEach(im => { im.style.maxHeight = ''; });
+  }
+
+  function place(units) {
     makePage(); colIdx = 0;
-
     if (fixedMode) {
       let count = 0;
       units.forEach(u => {
         if (u.dataset.sec === '1' && count > 0) { nextCol(); count = 0; }
         if (count >= CFG.perCol) { nextCol(); count = 0; }
-        curCol().appendChild(u);
-        u.style.flex = '0 0 ' + (100 / CFG.perCol) + '%';
-        count++;
+        let c = curCol();
+        c.classList.add('fixed');
+        u.style.flex = '0 1 ' + (100 / CFG.perCol) + '%';
+        c.appendChild(u); count++;
+        // 내용이 슬롯보다 커서 칸을 넘으면 → 이 문제를 다음 칸으로 (잘리는 것보다 낫다)
+        if (overflows(c) && c.children.length > 1) {
+          c.removeChild(u); nextCol(); c = curCol();
+          c.classList.add('fixed'); c.appendChild(u); count = 1;
+        }
+        if (overflows(c)) shrinkImages(u, c);
       });
-      document.querySelectorAll('.col').forEach(c => c.classList.add('fixed'));
     } else {
       units.forEach(u => {
-        const c = curCol();
+        let c = curCol();
+        u.style.paddingBottom = '0';           // 칸 끝에서는 풀이 여백이 없어도 되므로 내용만 먼저 검사
         c.appendChild(u);
-        if (c.scrollHeight > c.clientHeight + 1 && c.children.length > 1) {
-          c.removeChild(u); nextCol(); curCol().appendChild(u);
+        if (overflows(c) && c.children.length > 1) {
+          c.removeChild(u); nextCol(); c = curCol(); c.appendChild(u);
         }
+        if (overflows(c)) shrinkImages(u, c);
+        u.style.paddingBottom = '';            // 뒤에 문제가 이어지면 여백 유지
+      });
+      document.querySelectorAll('.col').forEach(c => {
+        if (c.lastElementChild) c.lastElementChild.style.paddingBottom = '0';
       });
     }
-    src.remove();
+  }
+
+  function layout(units) {
+    root.innerHTML = ''; pages.length = 0; colIdx = 0;
+    units.forEach(resetUnit);
+    place(units);
 
     const total = pages.length;
     document.querySelectorAll('.pt2').forEach(e => { e.textContent = total; });
 
     const bad = [];
-    if (fixedMode) {
-      document.querySelectorAll('.unit').forEach(u => {
-        if (u.scrollHeight > u.clientHeight + 2) bad.push(u.dataset.no + '번');
-      });
-    } else {
-      pages.forEach((p, i) => p.querySelectorAll('.col').forEach(c => {
-        if (c.scrollHeight > c.clientHeight + 2) bad.push((i + 1) + '쪽');
-      }));
-    }
+    pages.forEach((p, i) => p.querySelectorAll('.col').forEach(c => {
+      if (overflows(c)) bad.push((i + 1) + '쪽');
+    }));
     document.getElementById('warn').textContent = bad.length
-      ? '⚠ 칸을 넘치는 곳: ' + Array.from(new Set(bad)).join(', ') + ' (열당 문제 수·글자 크기·여백을 줄여 보세요)'
+      ? '⚠ 한 문제가 칸보다 길어 잘릴 수 있는 곳: ' + Array.from(new Set(bad)).join(', ') + ' (글자 크기·사진 크기를 줄여 보세요)'
       : '✔ 총 ' + total + '쪽';
+  }
+
+  let allUnits = [];
+  function firstLayout() {
+    const src = document.getElementById('source');
+    allUnits = Array.from(src.children);
+    layout(allUnits);
+    src.remove();
+    // 수식 글꼴이 뒤늦게 로드되며 높이가 달라질 수 있어 한 번 더 배치
+    setTimeout(() => layout(allUnits), 1500);
   }
 
   function run() {
@@ -787,7 +961,12 @@ body { font-family: "Batang","바탕","KoPubWorldBatang","AppleMyungjo","Noto Se
             {left: '$$', right: '$$', display: true},
             {left: '$', right: '$', display: false},
             {left: '\\(', right: '\\)', display: false},
-            {left: '\\[', right: '\\]', display: true}
+            {left: '\\[', right: '\\]', display: true},
+            {left: '\\begin{aligned}', right: '\\end{aligned}', display: true},
+            {left: '\\begin{align}', right: '\\end{align}', display: true},
+            {left: '\\begin{align*}', right: '\\end{align*}', display: true},
+            {left: '\\begin{gathered}', right: '\\end{gathered}', display: true},
+            {left: '\\begin{gather}', right: '\\end{gather}', display: true}
           ],
           throwOnError: false
         });
@@ -799,7 +978,7 @@ body { font-family: "Batang","바탕","KoPubWorldBatang","AppleMyungjo","Noto Se
     Promise.all(imgs.map(im => im.complete ? Promise.resolve()
         : new Promise(r => { im.onload = im.onerror = r; })))
       .then(() => (document.fonts ? document.fonts.ready : null))
-      .then(() => setTimeout(layout, 400));
+      .then(() => setTimeout(firstLayout, 400));
   }
   window.addEventListener('load', run);
 })();
@@ -834,8 +1013,24 @@ def build_exam_html(problems, cfg):
 
 # ═════════════════════════ 탭 3: 시험지 만들기 ═════════════════════════
 def autofill(ids, n):
+    s = st.session_state
     k = min(int(n), len(ids))
-    st.session_state["x_sel"] = random.sample(ids, k) if k else []
+    s["x_sel"] = random.sample(ids, k) if k else []
+    s["x_ver"] = s.get("x_ver", 0) + 1
+
+
+def pick_ids(ids, mode):
+    """보이는 문제 전체 선택/해제, 선택 모두 해제."""
+    s = st.session_state
+    cur = s.get("x_sel", [])
+    if mode == "add":
+        s["x_sel"] = cur + [i for i in ids if i not in cur]
+    elif mode == "remove":
+        gone = set(ids)
+        s["x_sel"] = [i for i in cur if i not in gone]
+    else:
+        s["x_sel"] = []
+    s["x_ver"] = s.get("x_ver", 0) + 1
 
 
 def record_used(ids):
@@ -855,7 +1050,8 @@ def render_exam_tab():
 
     conn = get_conn()
     pool = pd.read_sql_query(
-        "SELECT id, unit, concept, difficulty, type, points, status, last_used, body "
+        "SELECT id, title, unit, concept, difficulty, type, points, status, source, tags, "
+        "last_used, body "
         "FROM problems ORDER BY id",
         conn,
     )
@@ -863,6 +1059,8 @@ def render_exam_tab():
     if pool.empty:
         st.info("먼저 '문제 추가' 탭에서 문제를 입력해 주세요.")
         return
+    pool = pool.fillna({"title": "", "concept": "", "source": "", "tags": "", "last_used": ""})
+    pool["points"] = pool["points"].fillna(0).astype(int)
 
     # ① 시험 정보
     st.subheader("① 시험 정보")
@@ -896,49 +1094,109 @@ def render_exam_tab():
 
     # ② 문제 고르기
     st.subheader("② 문제 고르기")
-    labels = {
-        r.id: f"{r.id} · {r.unit} · 난이도{r.difficulty} · {r.type} · "
-        f"{r.body[:28].replace(chr(10), ' ')}"
-        for r in pool.itertuples()
-    }
+    s.setdefault("x_ver", 0)
+    all_ids = set(pool["id"])
+    s["x_sel"] = [i for i in s["x_sel"] if i in all_ids]
 
-    with st.expander("🎲 조건으로 자동 출제 (랜덤)", expanded=False):
-        fc = st.columns(4)
-        f_units = fc[0].multiselect("단원", UNITS, key="x_f_units")
-        f_diff = fc[1].slider("난이도", 1, 5, (1, 5), key="x_f_diff")
-        f_ok = fc[2].checkbox("검수완료만", False, key="x_f_ok")
-        f_excl = fc[3].number_input("최근 N일 내 출제 제외", 0, 365, 0, key="x_f_excl")
+    tag_opts = sorted({t for x in pool["tags"] for t in parse_tags(x)})
+    r1 = st.columns(3)
+    kw = r1[0].text_input("검색 (제목·본문·출처·태그·개념 / 띄어쓰기=AND)", key="x_kw")
+    src_kw = r1[1].text_input("출처 포함", key="x_src")
+    tags_sel = r1[2].multiselect("태그", tag_opts, key="x_tags")
+    r2 = st.columns(4)
+    units_sel = r2[0].multiselect("단원", UNITS, key="x_f_units")
+    types_sel = r2[1].multiselect("유형", TYPES, key="x_f_types")
+    diff_rng = r2[2].slider("난이도", 1, 5, (1, 5), key="x_f_diff")
+    excl_days = r2[3].number_input("최근 N일 내 출제 제외", 0, 365, 0, key="x_f_excl")
+    r3 = st.columns([1, 1, 3])
+    only_ok = r3[0].checkbox("검수완료만", False, key="x_f_ok")
+    tag_all = r3[1].checkbox("태그 모두 포함", True, key="x_tag_all")
 
-        flt = pool[pool["difficulty"].between(f_diff[0], f_diff[1])]
-        if f_units:
-            flt = flt[flt["unit"].isin(f_units)]
-        if f_ok:
-            flt = flt[flt["status"] == "검수완료"]
-        if f_excl > 0:
-            cutoff = (dt.date.today() - dt.timedelta(days=int(f_excl))).isoformat()
-            flt = flt[flt["last_used"].fillna("") < cutoff]
-
-        ac = st.columns([1, 1, 2])
-        n_pick = ac[0].number_input("뽑을 개수", 1, 100, min(10, max(len(flt), 1)), key="x_n")
-        ac[1].button(
-            "랜덤으로 담기",
-            on_click=autofill,
-            args=(flt["id"].tolist(), n_pick),
+    view = pool[pool["difficulty"].between(diff_rng[0], diff_rng[1])]
+    if units_sel:
+        view = view[view["unit"].isin(units_sel)]
+    if types_sel:
+        view = view[view["type"].isin(types_sel)]
+    if only_ok:
+        view = view[view["status"] == "검수완료"]
+    if excl_days > 0:
+        cutoff = (dt.date.today() - dt.timedelta(days=int(excl_days))).isoformat()
+        view = view[view["last_used"] < cutoff]  # 출제 이력 없음("")도 포함
+    if src_kw.strip():
+        view = view[view["source"].str.contains(src_kw.strip(), case=False, regex=False)]
+    if tags_sel:
+        want = set(tags_sel)
+        view = view[
+            view["tags"].apply(
+                lambda t: want <= set(parse_tags(t)) if tag_all else bool(want & set(parse_tags(t)))
+            )
+        ]
+    if kw.strip():
+        hay = (
+            view["title"] + " " + view["concept"] + " " + view["source"] + " "
+            + view["tags"] + " " + view["body"]
         )
-        ac[2].caption(f"조건에 맞는 문제 {len(flt)}개 (담으면 아래 선택 목록이 바뀌어요)")
+        mask = pd.Series(True, index=view.index)
+        for tok in kw.split():
+            mask &= hay.str.contains(tok, case=False, regex=False)
+        view = view[mask]
 
-    valid = [i for i in s["x_sel"] if i in labels]
-    s["x_sel"] = valid
-    options = list(dict.fromkeys(valid + pool["id"].tolist()))
-    st.multiselect(
-        "시험에 넣을 문제 (직접 선택/삭제 가능)",
-        options,
-        key="x_sel",
-        format_func=lambda i: labels.get(i, i),
-    )
+    view_ids = view["id"].tolist()
+    bc = st.columns([1.4, 1.4, 1.2, 3])
+    bc[0].button("보이는 문제 전체 선택", on_click=pick_ids, args=(view_ids, "add"))
+    bc[1].button("보이는 문제 전체 해제", on_click=pick_ids, args=(view_ids, "remove"))
+    bc[2].button("선택 모두 해제", on_click=pick_ids, args=(view_ids, "clear"))
+
+    with st.expander("🎲 보이는 문제 중 랜덤으로 담기"):
+        rc = st.columns([1, 1, 3])
+        n_pick = rc[0].number_input("개수", 1, 100, min(10, max(len(view), 1)), key="x_n")
+        rc[1].button("랜덤으로 담기", on_click=autofill, args=(view_ids, n_pick))
+        rc[2].caption("현재 선택이 랜덤 결과로 바뀌어요.")
+
+    if view.empty:
+        st.info("조건에 맞는 문제가 없어요.")
+    else:
+        sel_now = set(s["x_sel"])
+        base = pd.DataFrame(
+            {
+                "선택": [i in sel_now for i in view_ids],
+                "id": view_ids,
+                "제목": view["title"].tolist(),
+                "단원": view["unit"].tolist(),
+                "난이도": view["difficulty"].tolist(),
+                "유형": view["type"].tolist(),
+                "출처": view["source"].tolist(),
+                "태그": view["tags"].tolist(),
+                "배점": view["points"].tolist(),
+                "최근 출제": view["last_used"].tolist(),
+                "본문": [b[:40].replace("\n", " ") for b in view["body"]],
+            }
+        )
+        sig = hashlib.md5("|".join(view_ids).encode()).hexdigest()[:8]
+        picked = st.data_editor(
+            base,
+            key=f"x_pick_{s['x_ver']}_{sig}",  # 필터/일괄선택이 바뀌면 표 상태를 새로 시작
+            hide_index=True,
+            use_container_width=True,
+            height=min(420, 38 + 35 * len(base)),
+            disabled=[c for c in base.columns if c != "선택"],
+            column_config={"선택": st.column_config.CheckboxColumn("선택")},
+        )
+        checked = dict(zip(picked["id"], picked["선택"]))
+        cur = s["x_sel"]
+        # 필터 밖에서 이미 고른 문제는 유지, 보이는 문제는 체크 상태를 반영
+        s["x_sel"] = [i for i in cur if checked.get(i, True)] + [
+            i for i in picked["id"] if checked[i] and i not in cur
+        ]
+
     sel = s["x_sel"]
+    hidden = len([i for i in sel if i not in set(view_ids)])
+    bc[3].caption(
+        f"보이는 문제 {len(view)}개 · 선택됨 {len(sel)}개"
+        + (f" (필터 밖 {hidden}개 포함)" if hidden else "")
+    )
     if not sel:
-        st.info("문제를 선택하거나 '자동 출제'로 담아 주세요.")
+        st.info("위 표에서 체크박스로 문제를 선택해 주세요.")
         return
 
     # ③ 순서
@@ -949,6 +1207,10 @@ def render_exam_tab():
         {
             "순서": list(range(1, len(sel) + 1)),
             "id": sel,
+            "제목": [
+                by_id.loc[i, "title"] if isinstance(by_id.loc[i, "title"], str) else ""
+                for i in sel
+            ],
             "단원": [by_id.loc[i, "unit"] for i in sel],
             "난이도": [int(by_id.loc[i, "difficulty"]) for i in sel],
             "유형": [by_id.loc[i, "type"] for i in sel],
@@ -962,7 +1224,7 @@ def render_exam_tab():
         key=f"x_order_{sig}",
         hide_index=True,
         use_container_width=True,
-        disabled=["id", "단원", "난이도", "유형", "배점", "본문"],
+        disabled=["id", "제목", "단원", "난이도", "유형", "배점", "본문"],
         column_config={"순서": st.column_config.NumberColumn("순서", min_value=1, step=1)},
     )
     ed = edited.copy()
